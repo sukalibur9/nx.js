@@ -196,7 +196,11 @@ void nx_skia_gpu_present(void) {
 	}
 	s_gr->flush(s_fbo.get());
 	s_gr->submit();
-	eglSwapBuffers(s_dpy, s_surf);
+	if (eglSwapBuffers(s_dpy, s_surf) != EGL_TRUE) {
+		fprintf(stderr, "[skia] eglSwapBuffers failed: 0x%x\n",
+		        eglGetError());
+		fflush(stderr);
+	}
 }
 
 void nx_skia_gpu_screen_exit(void) {

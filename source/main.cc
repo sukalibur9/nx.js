@@ -170,6 +170,22 @@ static u32 js_fb_width = 0;
 static u32 js_fb_height = 0;
 static int is_running = 1;
 
+// Home/resume present guard: after the HOME menu suspends the app, the
+// display BufferQueue can briefly return NO_INIT (-19, surfaced as libnx
+// result 0x115D) if the first EGL swap happens before the layer has fully
+// reconnected. Mesa treats that as fatal, so the main loop holds presents
+// for a few frames after an applet resume/focus transition.
+static volatile int g_applet_resume_pending = 0;
+static volatile int g_applet_focus_changed_pending = 0;
+static AppletHookCookie g_applet_hook_cookie;
+static void nx_applet_hook(AppletHookType hook, void *param) {
+	(void)param;
+	if (hook == AppletHookType_OnResume)
+		g_applet_resume_pending = 1;
+	else if (hook == AppletHookType_OnFocusState)
+		g_applet_focus_changed_pending = 1;
+}
+
 // Applet-regime display funding (see main() for the full rationale). The
 // applet memory grant (~380 MiB) leaves little slack once V8 + the runtime
 // are up, yet the raster present needs ~11.2 MiB at framebufferInit time
@@ -1899,6 +1915,9 @@ int main(int argc, char *argv[]) {
 		// loop for applet message processing; its return value is only honored as
 		// an exit signal when NOT driving a GPU surface (legacy framebuffer apps
 		// rely on it to detect an OS-initiated close).
+		appletHook(&g_applet_hook_cookie, nx_applet_hook, NULL);
+		AppletFocusState last_focus_state = appletGetFocusState();
+		int present_resume_grace_frames = 0;
 		while (is_running) {
 			bool applet_active = appletMainLoop();
 			// When the screen is GPU-backed, EGL owns the NWindow and
@@ -1909,6 +1928,31 @@ int main(int argc, char *argv[]) {
 			// exits via + / Switch.exit() (handled below).
 			if (!screen_is_gpu && !nx_webgl_active() && !applet_active)
 				break;
+			AppletFocusState focus_state = appletGetFocusState();
+			if (g_applet_resume_pending ||
+			    g_applet_focus_changed_pending) {
+				g_applet_resume_pending = 0;
+				g_applet_focus_changed_pending = 0;
+				if (present_resume_grace_frames < 10)
+					present_resume_grace_frames = 10;
+				fprintf(stderr,
+				        "[applet] resume/focus change: holding present "
+				        "for %d frames\n",
+				        present_resume_grace_frames);
+				fflush(stderr);
+			}
+			if (focus_state != AppletFocusState_InFocus) {
+				if (present_resume_grace_frames < 10)
+					present_resume_grace_frames = 10;
+			} else if (last_focus_state != AppletFocusState_InFocus) {
+				if (present_resume_grace_frames < 10)
+					present_resume_grace_frames = 10;
+			}
+			last_focus_state = focus_state;
+			bool can_present = focus_state == AppletFocusState_InFocus &&
+			                   present_resume_grace_frames == 0;
+			if (present_resume_grace_frames > 0)
+				present_resume_grace_frames--;
 			if (!nx_ctx->had_error) {
 				// libuv: sockets, fs, dns, threadpool afters, timers.
 				uv_run(&loop, UV_RUN_NOWAIT);
@@ -1962,7 +2006,12 @@ int main(int argc, char *argv[]) {
 				break;
 			}
 
-			if (nx_ctx->rendering_mode == NX_RENDERING_MODE_CONSOLE) {
+			if (!can_present) {
+				// Still pace the loop at ~60 Hz while the display layer
+				// settles after resume; presenting here is what can hit
+				// BufferQueue NO_INIT (0x115D) inside Mesa/libnx.
+				svcSleepThread(16666667ULL);
+			} else if (nx_ctx->rendering_mode == NX_RENDERING_MODE_CONSOLE) {
 				consoleUpdate(print_console);
 			} else if (nx_ctx->rendering_mode == NX_RENDERING_MODE_CANVAS) {
 				if (nx_webgl_active()) {
