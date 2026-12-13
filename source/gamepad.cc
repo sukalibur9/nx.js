@@ -102,8 +102,10 @@ void nx_gamepad_get_raw_buttons(const FunctionCallbackInfo<Value> &info) {
 void nx_gamepad_get_device_type(const FunctionCallbackInfo<Value> &info) {
 	Isolate *iso = info.GetIsolate();
 	nx_gamepad_t *gamepad = nx::Unwrap<nx_gamepad_t>(info.This());
-	info.GetReturnValue().Set(
-	    Integer::NewFromUnsigned(iso, hidGetNpadDeviceType(gamepad->id)));
+	info.GetReturnValue().Set(Integer::NewFromUnsigned(
+	    iso, nx_hid_ensure_sharedmem("hidGetNpadDeviceType")
+	             ? hidGetNpadDeviceType(gamepad->id)
+	             : 0));
 }
 
 void nx_gamepad_get_style_set(const FunctionCallbackInfo<Value> &info) {

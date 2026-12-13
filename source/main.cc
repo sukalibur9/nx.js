@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <ada.h>
@@ -177,13 +178,35 @@ static int is_running = 1;
 // for a few frames after an applet resume/focus transition.
 static volatile int g_applet_resume_pending = 0;
 static volatile int g_applet_focus_changed_pending = 0;
+// Sleep/exit diagnostics: record every applet hook type so the main loop can
+// log it (with wall-clock time) to nxjs-debug.log. This distinguishes an OS
+// exit request (OnExitRequest hook / appletMainLoop() returning false) from
+// an outright termination of the suspended process (no log lines at all).
+static volatile unsigned g_applet_hook_pending_mask = 0;
 static AppletHookCookie g_applet_hook_cookie;
 static void nx_applet_hook(AppletHookType hook, void *param) {
 	(void)param;
+	if ((unsigned)hook < 32)
+		g_applet_hook_pending_mask |= (1u << (unsigned)hook);
 	if (hook == AppletHookType_OnResume)
 		g_applet_resume_pending = 1;
 	else if (hook == AppletHookType_OnFocusState)
 		g_applet_focus_changed_pending = 1;
+}
+static const char *nx_applet_hook_name(unsigned hook) {
+	switch (hook) {
+	case AppletHookType_OnFocusState: return "OnFocusState";
+	case AppletHookType_OnOperationMode: return "OnOperationMode";
+	case AppletHookType_OnPerformanceMode: return "OnPerformanceMode";
+	case AppletHookType_OnExitRequest: return "OnExitRequest";
+	case AppletHookType_OnResume: return "OnResume";
+	case AppletHookType_OnCaptureButtonShortPressed:
+		return "OnCaptureButtonShortPressed";
+	case AppletHookType_OnAlbumScreenShotTaken:
+		return "OnAlbumScreenShotTaken";
+	case AppletHookType_RequestToDisplay: return "RequestToDisplay";
+	default: return "Unknown";
+	}
 }
 
 // Applet-regime display funding (see main() for the full rationale). The
@@ -697,6 +720,8 @@ static void js_hid_get_touch_screen_states(
 	Isolate *iso = info.GetIsolate();
 	Local<Context> context = iso->GetCurrentContext();
 	HidTouchScreenState state = {0};
+	if (!nx_hid_ensure_sharedmem("hidGetTouchScreenStates"))
+		return;
 	hidGetTouchScreenStates(&state, 1);
 	if (state.count == 0) {
 		return;
@@ -732,7 +757,8 @@ static void js_hid_get_keyboard_states(
 	Isolate *iso = info.GetIsolate();
 	Local<Context> context = iso->GetCurrentContext();
 	HidKeyboardState state = {0};
-	hidGetKeyboardStates(&state, 1);
+	if (nx_hid_ensure_sharedmem("hidGetKeyboardStates"))
+		hidGetKeyboardStates(&state, 1);
 	Local<Object> obj = Object::New(iso);
 	obj->Set(context, nx_str(iso, "modifiers"),
 	         BigInt::NewFromUnsigned(iso, state.modifiers))
@@ -1918,8 +1944,40 @@ int main(int argc, char *argv[]) {
 		appletHook(&g_applet_hook_cookie, nx_applet_hook, NULL);
 		AppletFocusState last_focus_state = appletGetFocusState();
 		int present_resume_grace_frames = 0;
+		unsigned long long diag_frame = 0;
+		bool last_applet_active = true;
+		fprintf(stderr,
+		        "[applet-diag] loop start focus=%d epoch=%lld\n",
+		        (int)last_focus_state, (long long)time(NULL));
+		fflush(stderr);
 		while (is_running) {
+			diag_frame++;
 			bool applet_active = appletMainLoop();
+			if (applet_active != last_applet_active) {
+				fprintf(stderr,
+				        "[applet-diag] appletMainLoop -> %d frame=%llu "
+				        "focus=%d epoch=%lld\n",
+				        (int)applet_active, diag_frame,
+				        (int)appletGetFocusState(),
+				        (long long)time(NULL));
+				fflush(stderr);
+				last_applet_active = applet_active;
+			}
+			if (g_applet_hook_pending_mask) {
+				unsigned mask = g_applet_hook_pending_mask;
+				g_applet_hook_pending_mask = 0;
+				for (unsigned h = 0; h < 32; h++) {
+					if (mask & (1u << h)) {
+						fprintf(stderr,
+						        "[applet-diag] hook %s (%u) frame=%llu "
+						        "focus=%d epoch=%lld\n",
+						        nx_applet_hook_name(h), h, diag_frame,
+						        (int)appletGetFocusState(),
+						        (long long)time(NULL));
+					}
+				}
+				fflush(stderr);
+			}
 			// When the screen is GPU-backed, EGL owns the NWindow and
 			// appletMainLoop() can return false immediately, which would end the
 			// loop at frame 1 before a clean exit (leaking V8's svcMapMemory
@@ -1948,6 +2006,14 @@ int main(int argc, char *argv[]) {
 				if (present_resume_grace_frames < 10)
 					present_resume_grace_frames = 10;
 			}
+			if (focus_state != last_focus_state) {
+				fprintf(stderr,
+				        "[applet-diag] focus %d -> %d frame=%llu "
+				        "epoch=%lld\n",
+				        (int)last_focus_state, (int)focus_state,
+				        diag_frame, (long long)time(NULL));
+				fflush(stderr);
+			}
 			last_focus_state = focus_state;
 			bool can_present = focus_state == AppletFocusState_InFocus &&
 			                   present_resume_grace_frames == 0;
@@ -1964,8 +2030,10 @@ int main(int argc, char *argv[]) {
 				}
 			}
 
-			for (int i = 0; i < 8; i++) {
-				padUpdate(&nx_ctx->pads[i]);
+			if (nx_hid_ensure_sharedmem("padUpdate")) {
+				for (int i = 0; i < 8; i++) {
+					padUpdate(&nx_ctx->pads[i]);
+				}
 			}
 			u64 kDown = padGetButtonsDown(&nx_ctx->pads[0]);
 			bool plusDown = kDown & HidNpadButton_Plus;

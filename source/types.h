@@ -16,6 +16,8 @@
 #include <mbedtls/x509_crt.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <time.h>
 #include <switch.h>
 #include <uv.h>
 #include <v8.h>
@@ -43,6 +45,34 @@
 static inline v8::Local<v8::String> nx_str(v8::Isolate *iso, const char *s) {
 	return v8::String::NewFromUtf8(iso, s, v8::NewStringType::kInternalized)
 	    .ToLocalChecked();
+}
+
+// Guard against libnx's fatal HID abort (result 0x1159,
+// LibnxError_NotInitialized): hidGetTouchScreenStates /
+// hidGetKeyboardStates / hidGetNpad* diagAbortWithResult when the HID
+// shared-memory address is NULL. That address has been observed to become
+// NULL mid-session (after ~30-40 min of play) even though nothing in the
+// runtime calls hidExit, which turned a recoverable state into an
+// Atmosphere crash. Check before every shared-memory HID read; if it is
+// NULL, log it and reinitialize the hid service instead of aborting.
+static inline bool nx_hid_ensure_sharedmem(const char *where) {
+	if (hidGetSharedmemAddr() != NULL)
+		return true;
+	fprintf(stderr,
+	        "[hid-guard] sharedmem NULL at %s epoch=%lld; "
+	        "reinitializing hid\n",
+	        where, (long long)time(NULL));
+	fflush(stderr);
+	hidExit();
+	Result rc = hidInitialize();
+	if (R_SUCCEEDED(rc)) {
+		hidInitializeTouchScreen();
+		hidInitializeNpad();
+	}
+	fprintf(stderr, "[hid-guard] reinit rc=0x%x sharedmem=%p\n", rc,
+	        hidGetSharedmemAddr());
+	fflush(stderr);
+	return hidGetSharedmemAddr() != NULL;
 }
 
 // Attach a native function `FN` onto object `OBJ` under property `NAME`.

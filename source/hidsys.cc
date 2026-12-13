@@ -49,7 +49,7 @@ void nx_gamepad_connection_changed(const FunctionCallbackInfo<Value> &info) {
 	Isolate *iso = info.GetIsolate();
 	nx_context_t *ctx = nx_ctx(iso);
 	bool changed = false;
-	if (ctx->hidsys_available) {
+	if (ctx->hidsys_available && nx_hid_ensure_sharedmem("hidsys")) {
 		// Non-blocking: returns immediately whether or not the event fired.
 		if (R_SUCCEEDED(eventWait(&ctx->hidsys_conn_event, 0))) {
 			eventClear(&ctx->hidsys_conn_event);
@@ -138,7 +138,7 @@ void nx_gamepad_resolve_id(Isolate *iso, unsigned index, char *out,
 	snprintf(resolved, sizeof(resolved), "switch-gamepad-%u", index);
 	bool real = false;
 
-	if (ctx->hidsys_available) {
+	if (ctx->hidsys_available && nx_hid_ensure_sharedmem("hidsys")) {
 		// Slot 0 doubles as the handheld controller. In handheld mode the
 		// active controller lives under HidNpadIdType_Handheld (0x20), not
 		// No1 (0), so prefer whichever is currently connected for that slot.
