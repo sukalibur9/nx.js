@@ -197,6 +197,14 @@ static inline u32 padGetStyleSet(PadState *pad) {
 }
 
 // HID functions (no-ops on host)
+static inline void *hidGetSharedmemAddr(void) {
+	return (void *)1;
+}
+static inline Result hidInitialize(void) {
+	return 0;
+}
+static inline void hidExit(void) {}
+static inline void hidInitializeNpad(void) {}
 static inline void hidInitializeTouchScreen(void) {}
 static inline void hidInitializeKeyboard(void) {}
 static inline Result hidInitializeVibrationDevices(
