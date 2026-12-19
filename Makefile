@@ -90,7 +90,7 @@ CXXFLAGS	:=	$(CFLAGS) $(SKIA_CFLAGS) -fno-rtti -fno-exceptions -std=c++20 \
 			-Wno-comment -Wno-attributes -Wno-strict-aliasing
 
 ASFLAGS	:=	-g $(ARCH)
-LDFLAGS	=	-specs=${DEVKITPRO}/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
+LDFLAGS	=	-specs=${DEVKITPRO}/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map) -Wl,--wrap=__cxa_throw
 
 # V8 static libs must be linked in a --start-group (circular refs). The patched
 # archive in $(BUILD) (libc-horizon symbols weakened) takes precedence via -L.
