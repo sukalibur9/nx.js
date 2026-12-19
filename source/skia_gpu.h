@@ -36,6 +36,7 @@ sk_sp<SkSurface> nx_skia_gpu_screen_init(u32 width, u32 height, int samples,
 
 // Flush + submit the GPU surface and eglSwapBuffers (present one frame).
 void nx_skia_gpu_present(void);
+bool nx_skia_gpu_recreate_surface(void);
 
 // Tear down the GPU surface, GrDirectContext, and EGL. Idempotent.
 void nx_skia_gpu_screen_exit(void);

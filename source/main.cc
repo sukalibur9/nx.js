@@ -183,6 +183,7 @@ static volatile int g_applet_focus_changed_pending = 0;
 // exit request (OnExitRequest hook / appletMainLoop() returning false) from
 // an outright termination of the suspended process (no log lines at all).
 static volatile unsigned g_applet_hook_pending_mask = 0;
+static volatile unsigned long long g_diag_frame = 0;
 static AppletHookCookie g_applet_hook_cookie;
 static void nx_applet_hook(AppletHookType hook, void *param) {
 	(void)param;
@@ -207,6 +208,42 @@ static const char *nx_applet_hook_name(unsigned hook) {
 	case AppletHookType_RequestToDisplay: return "RequestToDisplay";
 	default: return "Unknown";
 	}
+}
+
+// Strong override of libnx's weak diagAbortWithResult: log the aborting
+// caller and HID sharedmem state before breaking, so an empty Atmosphere
+// fatal report still leaves evidence in nxjs-debug.log.
+extern "C" void diagAbortWithResult(Result res) {
+	fprintf(stderr,
+	        "[diag-abort] result=0x%x caller=%p sharedmem=%p frame=%llu "
+	        "epoch=%lld\n",
+	        res, __builtin_return_address(0), hidGetSharedmemAddr(),
+	        g_diag_frame, (long long)time(NULL));
+	fflush(stderr);
+	svcBreak(BreakReason_Panic, (uintptr_t)&res, sizeof(res));
+	__builtin_unreachable();
+}
+
+// Present-path throw guard: Mesa/libnx can throw a Result (e.g. LibnxBinder
+// BadValue 0x95D from BufferQueue) inside eglSwapBuffers. The runtime is
+// built -fno-exceptions, so catch cannot work; intercept __cxa_throw and
+// longjmp back to the present site instead of dying as an empty fatal.
+#include <csetjmp>
+static jmp_buf g_present_jmp;
+static volatile bool g_present_guard_active = false;
+extern "C" void __wrap___cxa_throw(void *ex, void *tinfo, void *dest) {
+	(void)tinfo; (void)dest;
+	Result rc = ex ? *(Result *)ex : 0;
+	fprintf(stderr,
+	        "[present-guard] caught throw Result 0x%x frame=%llu epoch=%lld\n",
+	        rc, g_diag_frame, (long long)time(NULL));
+	fflush(stderr);
+	if (g_present_guard_active) {
+		g_present_guard_active = false;
+		longjmp(g_present_jmp, 1);
+	}
+	svcBreak(BreakReason_Panic, (uintptr_t)&rc, sizeof(rc));
+	__builtin_unreachable();
 }
 
 // Applet-regime display funding (see main() for the full rationale). The
@@ -1944,20 +1981,19 @@ int main(int argc, char *argv[]) {
 		appletHook(&g_applet_hook_cookie, nx_applet_hook, NULL);
 		AppletFocusState last_focus_state = appletGetFocusState();
 		int present_resume_grace_frames = 0;
-		unsigned long long diag_frame = 0;
 		bool last_applet_active = true;
 		fprintf(stderr,
 		        "[applet-diag] loop start focus=%d epoch=%lld\n",
 		        (int)last_focus_state, (long long)time(NULL));
 		fflush(stderr);
 		while (is_running) {
-			diag_frame++;
+			g_diag_frame++;
 			bool applet_active = appletMainLoop();
 			if (applet_active != last_applet_active) {
 				fprintf(stderr,
 				        "[applet-diag] appletMainLoop -> %d frame=%llu "
 				        "focus=%d epoch=%lld\n",
-				        (int)applet_active, diag_frame,
+				        (int)applet_active, g_diag_frame,
 				        (int)appletGetFocusState(),
 				        (long long)time(NULL));
 				fflush(stderr);
@@ -1971,7 +2007,7 @@ int main(int argc, char *argv[]) {
 						fprintf(stderr,
 						        "[applet-diag] hook %s (%u) frame=%llu "
 						        "focus=%d epoch=%lld\n",
-						        nx_applet_hook_name(h), h, diag_frame,
+						        nx_applet_hook_name(h), h, g_diag_frame,
 						        (int)appletGetFocusState(),
 						        (long long)time(NULL));
 					}
@@ -2011,7 +2047,7 @@ int main(int argc, char *argv[]) {
 				        "[applet-diag] focus %d -> %d frame=%llu "
 				        "epoch=%lld\n",
 				        (int)last_focus_state, (int)focus_state,
-				        diag_frame, (long long)time(NULL));
+				        g_diag_frame, (long long)time(NULL));
 				fflush(stderr);
 			}
 			last_focus_state = focus_state;
@@ -2030,10 +2066,17 @@ int main(int argc, char *argv[]) {
 				}
 			}
 
-			if (nx_hid_ensure_sharedmem("padUpdate")) {
-				for (int i = 0; i < 8; i++) {
-					padUpdate(&nx_ctx->pads[i]);
-				}
+			for (int i = 0; i < 8; i++) {
+				if (!nx_hid_ensure_sharedmem("padUpdate"))
+					break;
+				padUpdate(&nx_ctx->pads[i]);
+			}
+			if (g_diag_frame % 3600 == 0) {
+				fprintf(stderr,
+				        "[hid-diag] frame=%llu sharedmem=%p epoch=%lld\n",
+				        g_diag_frame, hidGetSharedmemAddr(),
+				        (long long)time(NULL));
+				fflush(stderr);
 			}
 			u64 kDown = padGetButtonsDown(&nx_ctx->pads[0]);
 			bool plusDown = kDown & HidNpadButton_Plus;
@@ -2074,6 +2117,12 @@ int main(int argc, char *argv[]) {
 				break;
 			}
 
+			if (setjmp(g_present_jmp) != 0) {
+				present_resume_grace_frames = 10;
+				can_present = false;
+				nx_skia_gpu_recreate_surface();
+			}
+			g_present_guard_active = can_present;
 			if (!can_present) {
 				// Still pace the loop at ~60 Hz while the display layer
 				// settles after resume; presenting here is what can hit
@@ -2110,6 +2159,7 @@ int main(int argc, char *argv[]) {
 				}
 			}
 		}
+		g_present_guard_active = false;
 
 		// ---- Exit handler ------------------------------------------------
 		if (!nx_ctx->exit_handler.IsEmpty()) {

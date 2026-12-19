@@ -28,6 +28,8 @@ namespace {
 EGLDisplay s_dpy = nullptr;
 EGLSurface s_surf = nullptr;
 EGLContext s_ctx = nullptr;
+EGLConfig s_cfg = nullptr;
+NWindow *s_win = nullptr;
 
 sk_sp<GrDirectContext> s_gr;
 // The EGL window's FBO 0, double-buffered (the present target).
@@ -52,6 +54,8 @@ bool init_egl(NWindow *win) {
 	                        EGL_DEPTH_SIZE, 24, EGL_STENCIL_SIZE, 8,
 	                        EGL_NONE};
 	eglChooseConfig(s_dpy, attrs, &cfg, 1, &num);
+	s_cfg = cfg;
+	s_win = win;
 	if (!num)
 		return false;
 	s_surf = eglCreateWindowSurface(s_dpy, cfg, win, nullptr);
@@ -225,4 +229,33 @@ void nx_skia_gpu_screen_exit(void) {
 		eglTerminate(s_dpy);
 		s_dpy = nullptr;
 	}
+}
+
+bool nx_skia_gpu_recreate_surface(void) {
+	if (!s_dpy || !s_ctx || !s_cfg || !s_win)
+		return false;
+	eglMakeCurrent(s_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+	if (s_surf) {
+		eglDestroySurface(s_dpy, s_surf);
+		s_surf = nullptr;
+	}
+	s_surf = eglCreateWindowSurface(s_dpy, s_cfg, s_win, nullptr);
+	if (!s_surf) {
+		fprintf(stderr, "[skia] recreate surface failed: 0x%x\n",
+		        eglGetError());
+		fflush(stderr);
+		return false;
+	}
+	if (eglMakeCurrent(s_dpy, s_surf, s_surf, s_ctx) != EGL_TRUE) {
+		fprintf(stderr, "[skia] recreate makeCurrent failed: 0x%x\n",
+		        eglGetError());
+		fflush(stderr);
+		return false;
+	}
+	eglSwapInterval(s_dpy, 1);
+	if (s_gr)
+		s_gr->resetContext();
+	fprintf(stderr, "[skia] EGL surface recreated\n");
+	fflush(stderr);
+	return true;
 }
